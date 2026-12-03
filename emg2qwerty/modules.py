@@ -278,3 +278,54 @@ class TDSConvEncoder(nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         return self.tds_conv_blocks(inputs)  # (T, N, num_features)
+
+class Conformer_FFN(nn.Module):
+    """
+        Feed forward module of a conformer
+    """
+    
+    def __init__(self, d_model: int, expansion: int, dropout: float) -> None:
+        super().init()
+        self.FFN = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.Linear(d_model, d_model * expansion),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.linear(d_model*expansion, d_model),
+            nn.Dropout(dropout),
+        )
+    
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        return self.FFN(inputs)
+
+class Conformer_Cluster_Multiheaded_Attention(nn.Module):
+    """
+        Attention module of the conformer.
+        
+        Due to large sample during testing (order of 1e5), full self attention too expensive.
+        Using Cluster Attention. 
+    """
+    
+    def __init__(self, d_model: int, num_heads: int, chunk_size: int, dropout: float) -> None:
+        super().init()
+        self.chunk_size = chunk_size
+        self.attention = nn.MultiheadAttention(
+            embed_dim = d_model,
+            num_heads = num_heads,
+            dropout = dropout,
+            batch_first = True,
+        )
+    
+    
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        N, T, D = inputs.shape
+        C = self.chunk_size
+        
+        pad = (C - T % C) % C
+        x = nn.funtional.pad(inputs, (0,0,0,pad))
+        
+        T_pad = x[1]
+        num_chunks = T_pad // C
+        
+        
+        
