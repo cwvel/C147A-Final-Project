@@ -298,12 +298,9 @@ class Conformer_FFN(nn.Module):
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         return self.FFN(inputs)
 
-class Conformer_Cluster_Multiheaded_Attention(nn.Module):
+class Conformer_Chunked_Multiheaded_Attention(nn.Module):
     """
-        Attention module of the conformer.
-        
-        Due to large sample during testing (order of 1e5), full self attention too expensive.
-        Using Cluster Attention. 
+        Attention module of the conformer. Using chunked attention
     """
     
     def __init__(self, d_model: int, num_heads: int, chunk_size: int, dropout: float) -> None:
@@ -315,9 +312,8 @@ class Conformer_Cluster_Multiheaded_Attention(nn.Module):
             dropout = dropout,
             batch_first = True,
         )
-    
-    
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        
+    def forward(self, inputs: torch.Tensor, padding_mask: torch.Tensor) -> torch.Tensor:
         N, T, D = inputs.shape
         C = self.chunk_size
         
@@ -327,5 +323,52 @@ class Conformer_Cluster_Multiheaded_Attention(nn.Module):
         T_pad = x[1]
         num_chunks = T_pad // C
         
+        keep = torch.ones(N, T_pad, dtype=torch.bool)
+        keep[:, T:] = False
+        keep = keep.reshape(N*num_chunks, 1, 1, C)
         
+        keep[:, :T] &= ~padding_mask
         
+        keep = keep.reshape(N * num_chunks, C)
+        
+        x = self.attend(x,keep)
+    
+    def attend(self, x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+        B, C, D = x.shape 
+        head_dim = D // self.attention.num_heads
+        
+        qkv = nn.functional.linear(
+            x, self.attention.in_proj_weight, self.attention.in_proj_bias
+        )
+        
+        q, k, v = (i.reshape(B,C, self.attention.num_heads, head_dim).transpose(1,2) for i in qkv.chunk(3,dim=1))
+        
+        x = nn.functional.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=keep.reshape(B, 1, 1, C),
+            dropout_p=self.attention.dropout if self.training else 0.0,
+        )
+        
+        x = x.transpose(1,2).reshape(B,C,D)
+        
+        return nn.functional.linear(
+            x, self.attention.out_proj_weight, self.attention.out_proj.bias
+        )
+        
+class ConformerConv(nn.Module):
+    def __init__(self, d_model: int, kernel_size: int, dropout: float) -> None:
+        super.__init__()
+        
+        assert kernel_size % 2 == 1 # needed for depthwise_conv
+        
+        self.layer_norm1 = nn.LayerNorm(d_model)
+        self.pointwise_conv1 = nn.conv1d(d_model, 2*d_model, kernel_size = 1)
+        self.depth_conv = nn.conv1d(d_model, d_model, kernel_size = kernel_size, padding = kernel_size // 2, groups = d_model)
+        self.layer_norm2 = nn.LayerNorm(d_model)
+        self.pointwise_conv2 = nn.Conv1d(d_model, d_model, kernel_size = 1)
+        self.dropout = nn.Dropout(dropout)
+        
+    def forward(self, inputs: torch.Tensor, padding_mask: torch.Tensor) -> torch.Tensor:
+        x = self.layer_norm1(inputs)
