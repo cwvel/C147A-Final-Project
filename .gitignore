@@ -45,8 +45,6 @@ dmypy.json
 .hypothesis
 
 # Logs and checkpoints
-logs/
-lightning_logs/
 
 # Data
 data
@@ -58,3 +56,5 @@ wikitext-103-raw*
 
 #project specific
 models/
+!logs/CNN_LSTM/
+logs/CNN_LSTM/final_run/checkpoints
