@@ -4,6 +4,7 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
 import logging
 import os
 import pprint
@@ -135,6 +136,11 @@ def main(config: DictConfig):
         "best_checkpoint": trainer.checkpoint_callback.best_model_path,
     }
     pprint.pprint(results, sort_dicts=False)
+    results_json = config.get("results_json")
+    if results_json is not None:
+        Path(results_json).write_text(
+            json.dumps(results, indent=2) + "\n", encoding="utf-8"
+        )
 
 
 if __name__ == "__main__":
