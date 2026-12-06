@@ -423,3 +423,14 @@ class LSTMEncoder(nn.Module):
         else:
             out, _ = self.lstm(inputs)
         return self.layer_norm(self.dropout(out))  # (T, N, out_features)
+
+class ChannelAblation(nn.Module):
+    def __init__(self, keep_channels: list):
+        super().__init__()
+
+        mask = torch.zeros((2, 16), dtype=torch.bool)
+        mask[:, keep_channels] = True
+        self.register_buffer("mask", mask, persistent=False)
+
+    def forward(self, x: torch.Tensor):
+        return x * self.mask[None, None, :, :, None]

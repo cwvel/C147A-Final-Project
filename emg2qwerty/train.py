@@ -18,9 +18,18 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from emg2qwerty import transforms, utils
 from emg2qwerty.transforms import Transform
+from emg2qwerty.modules import ChannelAblation
 
 
 log = logging.getLogger(__name__)
+
+def apply_keep_channels(module, keep_channels):
+    channel_ablation = ChannelAblation(keep_channels)
+    module.add_module("channel_ablation", channel_ablation)
+    def ablate_channel(layer, inputs, output):
+        return channel_ablation(output)
+
+    module.frontend[0].register_forward_hook(ablate_channel)
 
 
 @hydra.main(version_base=None, config_path="../config", config_name="base")
@@ -70,6 +79,10 @@ def main(config: DictConfig):
             lr_scheduler=config.lr_scheduler,
             decoder=config.decoder,
         )
+
+    keep_channels = config.get("keep_channels")
+    if keep_channels is not None:
+        apply_keep_channels(module, keep_channels)
 
     # Instantiate LightningDataModule
     log.info(f"Instantiating LightningDataModule {config.datamodule}")
