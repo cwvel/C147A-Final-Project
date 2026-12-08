@@ -1,6 +1,5 @@
 """
-Plot validation CER vs. epoch for all models from their TensorBoard logs,
-for the report.
+Plot validation CER vs. epoch for the final CNN+LSTM run.
 
 Saves:
   results/val_cer_curves.pdf  (vector, use this in the LaTeX report)
@@ -21,13 +20,11 @@ import yaml
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 ROOT = Path(__file__).resolve().parents[1]
-LOGS = ROOT / "logs" / "2026-12-02"
 OUT_DIR = ROOT / "results"
 
-# (label, run folder, color, line style). Baseline is a neutral gray dashed
-# reference line; the three new models use the first three categorical slots.
+# (label, run folder, color, line style)
 RUNS = [
-    ("CNN+LSTM", LOGS / "22-55-00", "#00b894", "-"),
+    ("CNN+LSTM", ROOT / "logs" / "CNN_LSTM" / "final_run", "#00b894", "-"),
 ]
 MARKERS = ["s", "o", "^", "D"]  # secondary encoding for print / color vision
 
@@ -70,8 +67,7 @@ def main() -> None:
             "ytick.color": "#555555",
         }
     )
-    # Two panels with one y-axis each: (a) the whole run, (b) a zoom on the
-    # last 20 epochs, where the models separate.
+    # Show the full run and a zoom on the second half.
     fig, (ax_full, ax_zoom) = plt.subplots(
         1, 2, figsize=(5.5, 2.6), gridspec_kw={"width_ratios": [1.15, 1]}
     )
