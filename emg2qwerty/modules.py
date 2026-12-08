@@ -279,96 +279,257 @@ class TDSConvEncoder(nn.Module):
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         return self.tds_conv_blocks(inputs)  # (T, N, num_features)
 
+
 class Conformer_FFN(nn.Module):
+    """Feed forward module of a conformer (pre-norm, Swish, dropout).
+    Input and output are (..., d_model).
     """
-        Feed forward module of a conformer
-    """
-    
+
     def __init__(self, d_model: int, expansion: int, dropout: float) -> None:
-        super().init()
+        super().__init__()
         self.FFN = nn.Sequential(
             nn.LayerNorm(d_model),
             nn.Linear(d_model, d_model * expansion),
             nn.SiLU(),
             nn.Dropout(dropout),
-            nn.linear(d_model*expansion, d_model),
+            nn.Linear(d_model * expansion, d_model),
             nn.Dropout(dropout),
         )
-    
+
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         return self.FFN(inputs)
 
+
 class Conformer_Chunked_Multiheaded_Attention(nn.Module):
+    """Attention module of the conformer, using chunked attention: the sequence
+    is split into non-overlapping chunks of ``chunk_size`` frames (counted from
+    t = 0), and each frame attends only to the unpadded frames of its own chunk.
+
+    Inputs are (N, T, d_model) with ``padding_mask`` (N, T), True at padded
+    frames. Returns (N, T, d_model), zero at padded frames.
     """
-        Attention module of the conformer. Using chunked attention
-    """
-    
-    def __init__(self, d_model: int, num_heads: int, chunk_size: int, dropout: float) -> None:
-        super().init()
+
+    def __init__(
+        self, d_model: int, num_heads: int, chunk_size: int, dropout: float
+    ) -> None:
+        super().__init__()
+        assert d_model % num_heads == 0, "num_heads must divide d_model"
         self.chunk_size = chunk_size
+        # Used as a container for the in/out projection weights and dropout;
+        # the attention itself is computed in `attend`.
         self.attention = nn.MultiheadAttention(
-            embed_dim = d_model,
-            num_heads = num_heads,
-            dropout = dropout,
-            batch_first = True,
+            embed_dim=d_model,
+            num_heads=num_heads,
+            dropout=dropout,
+            batch_first=True,
         )
-        
-    def forward(self, inputs: torch.Tensor, padding_mask: torch.Tensor) -> torch.Tensor:
+
+    def forward(
+        self, inputs: torch.Tensor, padding_mask: torch.Tensor
+    ) -> torch.Tensor:
         N, T, D = inputs.shape
         C = self.chunk_size
-        
+
+        # Pad T up to a multiple of the chunk size
         pad = (C - T % C) % C
-        x = nn.funtional.pad(inputs, (0,0,0,pad))
-        
-        T_pad = x[1]
+        x = nn.functional.pad(inputs, (0, 0, 0, pad))  # (N, T_pad, D)
+        T_pad = x.shape[1]
         num_chunks = T_pad // C
-        
-        keep = torch.ones(N, T_pad, dtype=torch.bool)
-        keep[:, T:] = False
-        keep = keep.reshape(N*num_chunks, 1, 1, C)
-        
-        keep[:, :T] &= ~padding_mask
-        
+
+        # keep[b, j] is True if frame j of chunk b may be attended to
+        keep = torch.zeros(N, T_pad, dtype=torch.bool, device=inputs.device)
+        keep[:, :T] = ~padding_mask
         keep = keep.reshape(N * num_chunks, C)
-        
-        x = self.attend(x,keep)
-    
+        # A chunk made only of padding has no frame to attend to, and a softmax
+        # over an all-masked row gives NaN, which reaches the gradients. Let
+        # such chunks attend to all their frames: they are padding, and their
+        # outputs are zeroed below.
+        keep = keep | ~keep.any(dim=-1, keepdim=True)
+
+        x = x.reshape(N * num_chunks, C, D)
+        x = self.attend(x, keep)  # (N * num_chunks, C, D)
+        x = x.reshape(N, T_pad, D)[:, :T]
+
+        return x.masked_fill(padding_mask.unsqueeze(-1), 0.0)
+
     def attend(self, x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
-        B, C, D = x.shape 
-        head_dim = D // self.attention.num_heads
-        
+        B, C, D = x.shape
+        num_heads = self.attention.num_heads
+        head_dim = D // num_heads
+
         qkv = nn.functional.linear(
             x, self.attention.in_proj_weight, self.attention.in_proj_bias
+        )  # (B, C, 3 * D)
+
+        # (B, C, D) -> (B, num_heads, C, head_dim) for each of q, k, v
+        q, k, v = (
+            i.reshape(B, C, num_heads, head_dim).transpose(1, 2)
+            for i in qkv.chunk(3, dim=-1)
         )
-        
-        q, k, v = (i.reshape(B,C, self.attention.num_heads, head_dim).transpose(1,2) for i in qkv.chunk(3,dim=1))
-        
+
         x = nn.functional.scaled_dot_product_attention(
             q,
             k,
             v,
-            attn_mask=keep.reshape(B, 1, 1, C),
+            attn_mask=keep.reshape(B, 1, 1, C), 
             dropout_p=self.attention.dropout if self.training else 0.0,
         )
-        
-        x = x.transpose(1,2).reshape(B,C,D)
-        
+
+        x = x.transpose(1, 2).reshape(B, C, D)
+
         return nn.functional.linear(
-            x, self.attention.out_proj_weight, self.attention.out_proj.bias
+            x, self.attention.out_proj.weight, self.attention.out_proj.bias
         )
-        
+
+
 class ConformerConv(nn.Module):
+    """Convolution module of the conformer. Inputs are (N, T, d_model) with
+    ``padding_mask`` (N, T), True at padded frames. Returns (N, T, d_model).
+    """
+
     def __init__(self, d_model: int, kernel_size: int, dropout: float) -> None:
-        super.__init__()
-        
-        assert kernel_size % 2 == 1 # needed for depthwise_conv
-        
+        super().__init__()
+
+        assert kernel_size % 2 == 1  # odd kernel keeps T unchanged
+
         self.layer_norm1 = nn.LayerNorm(d_model)
-        self.pointwise_conv1 = nn.conv1d(d_model, 2*d_model, kernel_size = 1)
-        self.depth_conv = nn.conv1d(d_model, d_model, kernel_size = kernel_size, padding = kernel_size // 2, groups = d_model)
-        self.layer_norm2 = nn.LayerNorm(d_model)
-        self.pointwise_conv2 = nn.Conv1d(d_model, d_model, kernel_size = 1)
+        self.pointwise_conv1 = nn.Conv1d(d_model, 2 * d_model, kernel_size=1)
+        self.depthwise_conv = nn.Conv1d(
+            d_model,
+            d_model,
+            kernel_size=kernel_size,
+            padding=kernel_size // 2,
+            groups=d_model,
+        )
+        self.batch_norm = nn.BatchNorm1d(d_model)
+        self.pointwise_conv2 = nn.Conv1d(d_model, d_model, kernel_size=1)
         self.dropout = nn.Dropout(dropout)
-        
-    def forward(self, inputs: torch.Tensor, padding_mask: torch.Tensor) -> torch.Tensor:
-        x = self.layer_norm1(inputs)
+
+    def forward(
+        self, inputs: torch.Tensor, padding_mask: torch.Tensor
+    ) -> torch.Tensor:
+        x = self.layer_norm1(inputs)  # (N, T, D)
+        x = x.transpose(1, 2)  # (N, D, T)
+
+        x = nn.functional.glu(self.pointwise_conv1(x), dim=1)
+
+        x = x.masked_fill(padding_mask.unsqueeze(1), 0.0)
+
+        x = self.depthwise_conv(x)
+        x = nn.functional.silu(self.batch_norm(x))
+        x = self.pointwise_conv2(x)
+        x = self.dropout(x)
+
+        return x.transpose(1, 2)  # (N, T, D)
+
+
+class ConformerBlock(nn.Module):
+    """A conformer block (Gulati et al, https://arxiv.org/abs/2005.08100):
+    half-step FFN, chunked self-attention, convolution, half-step FFN, then a
+    final LayerNorm. Inputs and outputs are (N, T, d_model).
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        expansion: int,
+        kernel_size: int,
+        chunk_size: int,
+        dropout: float,
+    ) -> None:
+        super().__init__()
+        self.ffn1 = Conformer_FFN(d_model, expansion, dropout)
+        self.attention_norm = nn.LayerNorm(d_model)
+        self.attention = Conformer_Chunked_Multiheaded_Attention(
+            d_model, num_heads, chunk_size, dropout
+        )
+        self.attention_dropout = nn.Dropout(dropout)
+        self.conv = ConformerConv(d_model, kernel_size, dropout)
+        self.ffn2 = Conformer_FFN(d_model, expansion, dropout)
+        self.layer_norm = nn.LayerNorm(d_model)
+
+    def forward(
+        self, inputs: torch.Tensor, padding_mask: torch.Tensor
+    ) -> torch.Tensor:
+        x = inputs + 0.5 * self.ffn1(inputs)
+
+        x = x + self.attention_dropout(
+            self.attention(self.attention_norm(x), padding_mask)
+        )
+
+        x = x + self.conv(x, padding_mask)
+
+        x = x + 0.5 * self.ffn2(x)
+
+        return self.layer_norm(x)
+
+
+class ConformerEncoder(nn.Module):
+    """A stack of `ConformerBlock`s over a linear input projection.
+
+    Inputs are (T, N, num_features) with ``lengths`` (N,), the unpadded length
+    of each batch entry. Returns (T - crop_left, N, d_model): the first
+    ``crop_left`` frames are dropped, which the CTC module accounts for when
+    computing emission lengths.
+
+    ``conv_first``, ``left_chunks`` and ``rel_pos_bias`` are not implemented
+    yet and must be left at their defaults.
+    """
+
+    def __init__(
+        self,
+        num_features: int,
+        d_model: int = 256,
+        num_blocks: int = 3,
+        num_heads: int = 4,
+        ffn_expansion: int = 4,
+        conv_kernel_size: int = 31,
+        chunk_size: int = 256,
+        dropout: float = 0.1,
+        crop_left: int = 124,
+        conv_first: bool = False,
+        left_chunks: int = 0,
+        rel_pos_bias: bool = False,
+    ) -> None:
+        super().__init__()
+
+        if conv_first or left_chunks or rel_pos_bias:
+            raise NotImplementedError(
+                "conv_first, left_chunks and rel_pos_bias are not implemented"
+            )
+
+        self.crop_left = crop_left
+        self.proj = nn.Linear(num_features, d_model)
+        self.blocks = nn.ModuleList(
+            [
+                ConformerBlock(
+                    d_model=d_model,
+                    num_heads=num_heads,
+                    expansion=ffn_expansion,
+                    kernel_size=conv_kernel_size,
+                    chunk_size=chunk_size,
+                    dropout=dropout,
+                )
+                for _ in range(num_blocks)
+            ]
+        )
+
+    def forward(
+        self, inputs: torch.Tensor, lengths: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        T, N, _ = inputs.shape
+        if lengths is None:
+            padding_mask = torch.zeros(N, T, dtype=torch.bool, device=inputs.device)
+        else:
+            padding_mask = (
+                torch.arange(T, device=inputs.device)[None, :]
+                >= lengths.to(inputs.device)[:, None]
+            )  # (N, T), True at padded frames
+
+        x = self.proj(inputs)  # (T, N, d_model)
+        x = x.transpose(0, 1)  # (N, T, d_model)
+        for block in self.blocks:
+            x = block(x, padding_mask)
+        x = x.transpose(0, 1)  # (T, N, d_model)
+        return x[self.crop_left :]

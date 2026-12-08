@@ -1,0 +1,22 @@
+# @package _global_
+module:
+  _target_: emg2qwerty.lightning.ConformerCTCModule
+  in_features: 528  # freq * channels = (n_fft // 2 + 1) * 16
+  mlp_features: [384]
+  d_model: 256
+  num_blocks: 3
+  num_heads: 4
+  ffn_expansion: 4
+  conv_kernel_size: 31  # must be odd
+  chunk_size: 256  # attention chunk, ~2 sec at the 125Hz spectrogram rate
+  dropout: 0.1
+  crop_left: 124  # frames dropped from the start of the output, as the TDS baseline does
+  # Not implemented yet: must stay at these values
+  conv_first: false
+  left_chunks: 0
+  rel_pos_bias: false
+
+datamodule:
+  _target_: emg2qwerty.lightning.WindowedEMGDataModule
+  window_length: 8000  # 4 sec windows for 2kHz EMG
+  padding: [1800, 200]  # 900ms past context, 100ms future context
