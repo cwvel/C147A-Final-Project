@@ -8,6 +8,7 @@ from collections.abc import Sequence
 
 import torch
 from torch import nn
+import math
 
 
 class SpectrogramNorm(nn.Module):
@@ -278,3 +279,96 @@ class TDSConvEncoder(nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         return self.tds_conv_blocks(inputs)  # (T, N, num_features)
+
+
+class GRUEncoder(nn.Module):
+    def __init__(
+        self,
+        input_size,
+        hidden_size=256,
+        num_layers=2,
+        dropout=0.1
+    ):
+        super().__init__()
+
+        self.gru = nn.GRU(
+            input_size=input_size,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            dropout=dropout if num_layers > 1 else 0.0,
+            batch_first=False,
+            bidirectional=False,
+        )
+
+    def forward(self, inputs):
+        outputs, hidden = self.gru(inputs)
+        return outputs
+
+class SinusoidalPositionalEncoding(nn.Module):
+    def __init__(
+        self,
+        d_model,
+        max_len
+    ):
+        super().__init__()
+        if d_model % 2 != 0:
+            raise ValueError("d_model must be even")
+
+        positions = torch.arange(max_len).unsqueeze(1)
+        freqs = torch.exp(
+            torch.arange(0, d_model, 2) * (-math.log(10000.0) / d_model)
+        )
+
+        encoding = torch.zeros(max_len, d_model)
+        encoding[:, 0::2] = torch.sin(positions * freqs)
+        encoding[:, 1::2] = torch.cos(positions * freqs)
+
+        self.register_buffer("encoding", encoding.unsqueeze(1))
+
+    def forward(self, inputs):
+        # in: (T, N, d_model)
+        if inputs.shape[0] > self.encoding.shape[0]:
+            raise ValueError("sequence exceeds max_len")
+
+        return inputs + self.encoding[:inputs.shape[0]].to(dtype=inputs.dtype)
+
+class MyTransformerEncoder(nn.Module):
+    def __init__(
+        self,
+        input_size=768,
+        d_model=256,
+        nhead=4,
+        num_layers=2,
+        dropout=0.1,
+        max_len=4096
+    ):
+        super().__init__()
+        self.projection = nn.Linear(input_size, d_model)
+        self.position = SinusoidalPositionalEncoding(
+            d_model=d_model,
+            max_len=max_len,
+        )
+
+        layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=4 * d_model,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=False,
+            norm_first=True,
+        )
+
+        self.encoder = nn.TransformerEncoder(
+            layer,
+            num_layers=num_layers,
+            norm=nn.LayerNorm(d_model),
+        )
+
+    def forward(self, inputs, padding_mask=None):
+        # in: (T, N, 768)
+        x = self.projection(inputs)
+        x = self.position(x)
+        return self.encoder(x, src_key_padding_mask=padding_mask)
+
+
