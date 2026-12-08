@@ -27,10 +27,7 @@ OUT_DIR = ROOT / "results"
 # (label, run folder, color, line style). Baseline is a neutral gray dashed
 # reference line; the three new models use the first three categorical slots.
 RUNS = [
-    ("TDS baseline", LOGS / "13-37-55", "#8c8c8c", "--"),
-    ("Dilated CNN", LOGS / "14-59-46", "#257de0", "-"),
-    ("BiLSTM", LOGS / "16-25-54", "#f47230", "-"),
-    ("CNN+LSTM", LOGS / "18-19-53", "#00b894", "-"),
+    ("CNN+LSTM", LOGS / "22-55-00", "#00b894", "-"),
 ]
 MARKERS = ["s", "o", "^", "D"]  # secondary encoding for print / color vision
 

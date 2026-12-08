@@ -59,3 +59,5 @@ wikitext-103-raw*
 
 #project specific
 models/
+!logs/CNN_LSTM/
+logs/CNN_LSTM/final_run/checkpoints
