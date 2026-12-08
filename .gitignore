@@ -47,6 +47,7 @@ dmypy.json
 # Logs and checkpoints
 logs/
 lightning_logs/
+/results/channel_ablation/
 
 # Data
 data

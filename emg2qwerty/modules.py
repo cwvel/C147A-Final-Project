@@ -278,3 +278,159 @@ class TDSConvEncoder(nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         return self.tds_conv_blocks(inputs)  # (T, N, num_features)
+
+
+# ---------------------------------------------------------------------------
+# Part (a): plain temporal CNN encoder (residual, dilated 1D convolutions)
+# ---------------------------------------------------------------------------
+
+
+class TemporalResBlock(nn.Module):
+    """Residual block of two dilated 1D convolutions over time.
+
+    Conv1d -> BatchNorm -> GELU -> Dropout -> Conv1d -> BatchNorm, then a skip
+    connection, GELU and Dropout. "Same" padding keeps the sequence length
+    unchanged, so the CTC length bookkeeping in the LightningModule still holds.
+
+    Input and output shape: (N, channels, T).
+    """
+
+    def __init__(
+        self, channels: int, kernel_size: int, dilation: int, dropout: float
+    ) -> None:
+        super().__init__()
+        assert kernel_size % 2 == 1, "kernel_size must be odd for 'same' padding"
+        padding = (kernel_size - 1) // 2 * dilation
+
+        self.net = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size, padding=padding, dilation=dilation),
+            nn.BatchNorm1d(channels),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Conv1d(channels, channels, kernel_size, padding=padding, dilation=dilation),
+            nn.BatchNorm1d(channels),
+        )
+        self.act = nn.GELU()
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.dropout(self.act(x + self.net(x)))  # (N, C, T)
+
+
+class CNNEncoder(nn.Module):
+    """Temporal CNN encoder: a 1x1 input projection followed by a stack of
+    dilated residual blocks. Dilations that grow (1, 2, 4, 8, ...) give a wide
+    temporal receptive field with few layers.
+
+    Receptive field (in spectrogram frames) = 1 + sum over blocks of
+    2 * (kernel_size - 1) * dilation. With kernel_size=5 and dilations
+    (1, 2, 4, 8) x 2 that is 241 frames, i.e. ~1.9 s at 125 Hz.
+
+    Args:
+        num_features (int): Input feature size for inputs of shape (T, N, num_features).
+        hidden_channels (int): Channels used inside the CNN (also the output size).
+        kernel_size (int): Temporal kernel size (odd).
+        dilations (list): One dilation per residual block.
+        dropout (float): Dropout probability.
+
+    Returns a tensor of shape (T, N, hidden_channels).
+    """
+
+    def __init__(
+        self,
+        num_features: int,
+        hidden_channels: int = 256,
+        kernel_size: int = 5,
+        dilations: Sequence[int] = (1, 2, 4, 8, 1, 2, 4, 8),
+        dropout: float = 0.2,
+    ) -> None:
+        super().__init__()
+        assert len(dilations) > 0
+        self.out_features = hidden_channels
+
+        self.input_proj = nn.Sequential(
+            nn.Conv1d(num_features, hidden_channels, kernel_size=1),
+            nn.BatchNorm1d(hidden_channels),
+            nn.GELU(),
+        )
+        self.blocks = nn.Sequential(
+            *[
+                TemporalResBlock(hidden_channels, kernel_size, d, dropout)
+                for d in dilations
+            ]
+        )
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        x = inputs.permute(1, 2, 0)  # (T, N, C) -> (N, C, T)
+        x = self.input_proj(x)
+        x = self.blocks(x)
+        return x.permute(2, 0, 1)  # (N, C, T) -> (T, N, C)
+
+
+# ---------------------------------------------------------------------------
+# Part (a): recurrent encoder (bidirectional LSTM)
+# ---------------------------------------------------------------------------
+
+
+class LSTMEncoder(nn.Module):
+    """Stacked (optionally bidirectional) LSTM encoder over time.
+
+    Uses `pack_padded_sequence` when sequence lengths are given, so zero
+    padding added by the collate function doesn't leak into the hidden state
+    (this matters for the backward direction of a bidirectional LSTM).
+
+    Args:
+        num_features (int): Input feature size for inputs of shape (T, N, num_features).
+        hidden_size (int): LSTM hidden size per direction.
+        num_layers (int): Number of stacked LSTM layers.
+        bidirectional (bool): Whether to use a bidirectional LSTM.
+        dropout (float): Dropout between LSTM layers and on the output.
+
+    Returns a tensor of shape (T, N, hidden_size * num_directions).
+    """
+
+    def __init__(
+        self,
+        num_features: int,
+        hidden_size: int = 256,
+        num_layers: int = 3,
+        bidirectional: bool = True,
+        dropout: float = 0.2,
+    ) -> None:
+        super().__init__()
+        self.out_features = hidden_size * (2 if bidirectional else 1)
+
+        self.lstm = nn.LSTM(
+            input_size=num_features,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            bidirectional=bidirectional,
+            dropout=dropout if num_layers > 1 else 0.0,
+        )  # time-first: (T, N, C)
+        self.dropout = nn.Dropout(dropout)
+        self.layer_norm = nn.LayerNorm(self.out_features)
+
+    def forward(
+        self, inputs: torch.Tensor, lengths: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        T = inputs.shape[0]
+        if lengths is not None:
+            packed = nn.utils.rnn.pack_padded_sequence(
+                inputs, lengths.cpu().long(), enforce_sorted=False
+            )
+            out, _ = self.lstm(packed)
+            out, _ = nn.utils.rnn.pad_packed_sequence(out, total_length=T)
+        else:
+            out, _ = self.lstm(inputs)
+        return self.layer_norm(self.dropout(out))  # (T, N, out_features)
+
+class ChannelAblation(nn.Module):
+    def __init__(self, keep_channels: list):
+        super().__init__()
+
+        mask = torch.zeros((2, 16), dtype=torch.bool)
+        mask[:, keep_channels] = True
+        self.register_buffer("mask", mask, persistent=False)
+
+    def forward(self, x: torch.Tensor):
+        return x * self.mask[None, None, :, :, None]
